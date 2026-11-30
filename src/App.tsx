@@ -6,11 +6,11 @@ import {
   caravanaDesdeQR, validarRegistro, type Etapa, type Resultado
 } from "./reglas";
 import { exportarExcel, leerHistorialExcel } from "./datalake";
-import { modoDemo, sincronizar, bajarHistoria } from "./sync";
+import { modo, modoDemo, sincronizar, bajarHistoria, leerWebhook, guardarWebhook, probarWebhook } from "./sync";
 import { iniciarAuth, cuenta, entrar, salir } from "./auth";
 import { Escaner } from "./Escaner";
 
-type Vista = { tipo: "inicio" } | { tipo: "carga"; sesionId: string; editarId?: string } | { tipo: "lista"; sesionId: string };
+type Vista = { tipo: "inicio" } | { tipo: "ajustes" } | { tipo: "carga"; sesionId: string; editarId?: string } | { tipo: "lista"; sesionId: string };
 
 export default function App() {
   const [vista, setVista] = useState<Vista>({ tipo: "inicio" });
@@ -34,7 +34,9 @@ export default function App() {
   }, []);
   useEffect(() => { if (online && usuario) subir(); }, [online, usuario, subir]);
   useEffect(() => { const t = setInterval(subir, 60000); return () => clearInterval(t); }, [subir]);
+  const [, refrescar] = useState(0);
   const demo = authListo && modoDemo();
+  const conFlujo = authListo && modo() === "webhook";
 
   return (
     <div className="app">
@@ -42,11 +44,18 @@ export default function App() {
         <button className="titulo" onClick={() => setVista({ tipo: "inicio" })}>RCC Carga</button>
         <span className={"pill " + (online ? "ok" : "off")}>{online ? "Con señal" : "Sin señal"}</span>
         <button className="pill" onClick={subir} disabled={demo}>{pendientes} sin subir</button>
+        <button className="pill" onClick={() => setVista({ tipo: "ajustes" })} aria-label="Ajustes">Ajustes</button>
       </header>
       {demo && (
         <div className="demo">
           Modo demo: los datos quedan en este teléfono y se exportan a Excel.{" "}
-          {online && window.self === window.top && <button className="link" onClick={() => entrar()}>Entrar con Microsoft</button>}
+          <button className="link" onClick={() => setVista({ tipo: "ajustes" })}>Configurar envío</button>
+        </div>
+      )}
+      {conFlujo && (
+        <div className="cuenta">
+          <span>Envío a flujo (n8n)</span>
+          {sync && <span>{sync}</span>}
         </div>
       )}
       {!demo && usuario && (
@@ -57,6 +66,12 @@ export default function App() {
         </div>
       )}
       <main>
+        {vista.tipo === "ajustes" && (
+          <Ajustes
+            online={online}
+            onListo={() => { refrescar(n => n + 1); setVista({ tipo: "inicio" }); subir(); }}
+          />
+        )}
         {vista.tipo === "inicio" && <Inicio usuario={usuario} onAbrir={(id, a) => setVista(a === "lista" ? { tipo: "lista", sesionId: id } : { tipo: "carga", sesionId: id })} />}
         {vista.tipo === "carga" && (
           <Carga
@@ -111,7 +126,7 @@ function Inicio({ onAbrir, usuario }: { onAbrir: (sesionId: string, a: "carga" |
     guardar("operario", operario.trim());
     const s: Sesion = { id: nuevoId(), cliente, etapa: etapa as Etapa, fecha, operario: operario.trim(), creadaEn: new Date().toISOString() };
     await db.sesiones.add(s);
-    if (!modoDemo() && navigator.onLine) bajar(); // refresca la historia sin frenar la carga
+    if (modo() === "sharepoint" && navigator.onLine) bajar(); // refresca la historia sin frenar la carga
     onAbrir(s.id, "carga");
   }
 
@@ -169,7 +184,7 @@ function Inicio({ onAbrir, usuario }: { onAbrir: (sesionId: string, a: "carga" |
       {cliente && (
         <p className="nota">
           {nHist ? `Hay ${nHist} registros de historia de ${cliente} para precargar paridades y detectar duplicados.` : `Sin historia de ${cliente} en este teléfono.`}{" "}
-          {!modoDemo()
+          {modo() === "sharepoint"
             ? <button className="link" disabled={bajando} onClick={bajar}>{bajando ? "Bajando…" : "Actualizar historia desde SharePoint"}</button>
             : <button className="link" onClick={() => archivo.current?.click()}>Cargar historia desde un Excel del Data Lake</button>}
           <input ref={archivo} type="file" accept=".xlsx,.xls" hidden onChange={e => e.target.files?.[0] && importar(e.target.files[0])} />
@@ -423,6 +438,61 @@ function Lista({ sesionId, onCargar, onEditar, onSalir, onCambio }: { sesionId: 
         </tbody>
       </table>
       <button className="btn secundario" onClick={onSalir}>Terminar</button>
+    </section>
+  );
+}
+
+// ---------------- Ajustes: cómo se envían los datos ----------------
+
+function Ajustes({ online, onListo }: { online: boolean; onListo: () => void }) {
+  const actual = leerWebhook();
+  const [url, setUrl] = useState(actual?.url || "");
+  const [clave, setClave] = useState(actual?.clave || "");
+  const [msg, setMsg] = useState<{ ok: boolean; texto: string } | null>(null);
+  const [probando, setProbando] = useState(false);
+  const urlValida = /^https:\/\/\S+$/.test(url.trim());
+
+  async function probar() {
+    setProbando(true); setMsg(null);
+    try { setMsg({ ok: true, texto: await probarWebhook({ url: url.trim(), clave: clave.trim() }) }); }
+    catch (e) { setMsg({ ok: false, texto: `No se pudo conectar: ${(e as Error).message}` }); }
+    finally { setProbando(false); }
+  }
+
+  return (
+    <section>
+      <h1>Ajustes</h1>
+      <p className="nota" style={{ marginTop: 0 }}>
+        Modo actual: <strong>{modo() === "sharepoint" ? "SharePoint (cuenta Microsoft)" : modo() === "webhook" ? "Envío a flujo (n8n)" : "Demo (solo Excel)"}</strong>
+      </p>
+
+      <h2>Envío a un flujo (n8n)</h2>
+      <p className="nota">Con señal, la app manda cada registro a este link y el flujo lo guarda en SharePoint.</p>
+      <label className="campo">
+        <span>Link del webhook</span>
+        <input value={url} onChange={e => setUrl(e.target.value)} placeholder="https://…/webhook/rcc-carga" inputMode="url" autoCapitalize="off" spellCheck={false} />
+      </label>
+      <label className="campo">
+        <span>Clave <em>(la misma que pusiste en el flujo)</em></span>
+        <input value={clave} onChange={e => setClave(e.target.value)} autoCapitalize="off" spellCheck={false} />
+      </label>
+      <div className="acciones">
+        <button className="btn secundario" disabled={!urlValida || !online || probando} onClick={probar}>{probando ? "Probando…" : "Probar conexión"}</button>
+        <button className="btn" disabled={!urlValida} onClick={() => { guardarWebhook({ url: url.trim(), clave: clave.trim() }); onListo(); }}>Guardar</button>
+      </div>
+      {!online && <p className="nota">Sin señal: guardá ahora y la app envía cuando vuelva.</p>}
+      {msg && <p className={msg.ok ? "ok-msg" : "error"}>{msg.texto}</p>}
+      {actual && (
+        <button className="btn secundario" onClick={() => { guardarWebhook(null); onListo(); }}>Quitar el envío (volver a modo demo)</button>
+      )}
+
+      {window.self === window.top && modo() !== "sharepoint" && (
+        <>
+          <h2>SharePoint directo</h2>
+          <p className="nota">Requiere que TI habilite la app en Entra ID.</p>
+          <button className="btn secundario" disabled={!online} onClick={() => entrar()}>Entrar con Microsoft</button>
+        </>
+      )}
     </section>
   );
 }

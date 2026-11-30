@@ -16,9 +16,86 @@ import { normalizarEtapa, normalizarCaravana, semanaDeFecha, hoyISO } from "./re
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
 
-/** Modo demo: sin cuenta Microsoft, o forzado con ?demo=1. Los datos solo se exportan a Excel. */
-export function modoDemo(): boolean {
-  return new URLSearchParams(location.search).has("demo") || !cuenta();
+// ---- Modo de envío ----
+// "sharepoint": con cuenta Microsoft, escribe en la Lista por Graph.
+// "webhook":    sin cuenta, manda los registros a un flujo (n8n) por un link.
+// "demo":       sin nada configurado; los datos solo se exportan a Excel.
+
+export interface ConfigWebhook { url: string; clave: string }
+
+const KEY_WH = "rcc.webhook";
+export function leerWebhook(): ConfigWebhook | null {
+  try { const v = JSON.parse(localStorage.getItem(KEY_WH) || "null"); return v?.url ? v : null; } catch { return null; }
+}
+export function guardarWebhook(c: ConfigWebhook | null) {
+  try { c?.url ? localStorage.setItem(KEY_WH, JSON.stringify(c)) : localStorage.removeItem(KEY_WH); } catch { /* sin storage */ }
+}
+
+/** Permite configurar un teléfono con un solo link: ...?webhook=<url>&clave=<clave>. Lo guarda y limpia la dirección. */
+export function tomarWebhookDeLaDireccion() {
+  const q = new URLSearchParams(location.search);
+  const url = q.get("webhook");
+  if (!url) return;
+  guardarWebhook({ url, clave: q.get("clave") || "" });
+  q.delete("webhook"); q.delete("clave");
+  const resto = q.toString();
+  history.replaceState(null, "", location.pathname + (resto ? "?" + resto : ""));
+}
+
+export type Modo = "sharepoint" | "webhook" | "demo";
+export function modo(): Modo {
+  if (new URLSearchParams(location.search).has("demo")) return "demo";
+  if (cuenta()) return "sharepoint";
+  if (leerWebhook()) return "webhook";
+  return "demo";
+}
+/** Sin envío configurado: los datos solo se exportan a Excel. */
+export function modoDemo(): boolean { return modo() === "demo"; }
+
+/** Fila que se manda al flujo: columnas del Data Lake + control. */
+export function filaParaFlujo(r: Registro) {
+  return {
+    id_registro: r.id, Cliente: r.cliente, Fecha: r.fecha, Semana: r.semana, Etapa: r.etapa,
+    Caravana: r.caravana, Paridad: r.paridad, Medicion: r.medicion,
+    CargadoEn: r.cargadoEn, EditadoEn: r.editadoEn || "", Operario: r.operario, Origen: r.origen,
+    Estado: r.anulado ? "Anulado" : "Pendiente de aprobar"
+  };
+}
+
+async function postWebhook(cfg: ConfigWebhook, cuerpo: unknown) {
+  const resp = await fetch(cfg.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(cfg.clave ? { "X-RCC-Clave": cfg.clave } : {}) },
+    body: JSON.stringify(cuerpo)
+  });
+  if (!resp.ok) throw new Error(`El flujo respondió ${resp.status}${resp.status === 403 || resp.status === 401 ? " (clave incorrecta)" : ""}`);
+  return resp.json().catch(() => ({}));
+}
+
+/** Manda un mensaje de prueba al flujo (el flujo no lo guarda). */
+export async function probarWebhook(cfg: ConfigWebhook): Promise<string> {
+  const r = await postWebhook(cfg, { origen: "rcc-carga", prueba: true, registros: [] });
+  return r?.mensaje || "El flujo respondió bien.";
+}
+
+async function sincronizarWebhook(cfg: ConfigWebhook) {
+  const pendientes = await db.registros.where("estado").equals("pendiente").toArray();
+  let enviados = 0, fallidos = 0;
+  for (let i = 0; i < pendientes.length; i += 50) {
+    const lote = pendientes.slice(i, i + 50);
+    try {
+      await postWebhook(cfg, { origen: "rcc-carga", version: 1, registros: lote.map(filaParaFlujo) });
+      for (const r of lote) {
+        if (r.anulado) await db.registros.delete(r.id);
+        else await db.registros.update(r.id, { estado: "sincronizado", spItemId: "flujo", errorSync: undefined });
+      }
+      enviados += lote.length;
+    } catch (e) {
+      fallidos += lote.length;
+      for (const r of lote) await db.registros.update(r.id, { errorSync: (e as Error).message });
+    }
+  }
+  return { enviados, fallidos };
 }
 
 async function graph(path: string, init: RequestInit = {}) {
@@ -81,7 +158,7 @@ async function buscarPorIdRegistro(siteId: string, listId: string, id: string): 
 
 async function enviarUno(r: Registro, siteId: string, listId: string) {
   const base = `/sites/${siteId}/lists/${listId}/items`;
-  let itemId = r.spItemId || null;
+  let itemId = r.spItemId && r.spItemId !== "flujo" ? r.spItemId : null;
   if (!itemId) {
     try {
       itemId = (await graph(base, { method: "POST", body: JSON.stringify({ fields: campos(r) }) })).id as string;
@@ -105,6 +182,7 @@ export function sincronizar(): Promise<{ enviados: number; fallidos: number }> {
   if (enCurso) return enCurso;
   enCurso = (async () => {
     if (modoDemo() || !navigator.onLine) return { enviados: 0, fallidos: 0 };
+    if (modo() === "webhook") return sincronizarWebhook(leerWebhook()!);
     const pendientes = await db.registros.where("estado").equals("pendiente").toArray();
     if (!pendientes.length) return { enviados: 0, fallidos: 0 };
     const { siteId, listId } = await ids();
@@ -120,7 +198,7 @@ export function sincronizar(): Promise<{ enviados: number; fallidos: number }> {
 
 /** Baja la historia de la granja: el Excel del Data Lake + lo cargado en la Lista en las últimas semanas. */
 export async function bajarHistoria(cliente: string): Promise<{ dataLake: number; entrada: number }> {
-  if (modoDemo() || !navigator.onLine) return { dataLake: 0, entrada: 0 };
+  if (modo() !== "sharepoint" || !navigator.onLine) return { dataLake: 0, entrada: 0 };
   const sp = CONFIG.sharepoint;
   const { siteId, listId } = await ids();
 

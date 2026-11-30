@@ -53,3 +53,9 @@ Con la cuenta iniciada:
 1. Pase de la Lista al Excel Master (n8n o Power Automate), con aprobación.
 2. Usuarios por granja (que cada uno vea solo la suya).
 3. Ajustar la lectura del QR cuando sepamos qué trae la ficha.
+
+## Envío a n8n (sin licencia Premium ni Entra ID)
+- En la app: **Ajustes → Envío a un flujo**, pegar el link del webhook y la clave, **Probar conexión** y **Guardar**. También se puede configurar un teléfono con un link: `https://<app>/?webhook=<link>&clave=<clave>`.
+- La app manda lotes de hasta 50 registros como JSON (`{ origen, version, registros: [...] }`) con la clave en el encabezado `X-RCC-Clave`.
+- Flujo listo para importar: `n8n/flujo-rcc-carga.json` (Webhook con Header Auth → separa registros → Excel 365 "upsert" por `id_registro` → responde OK). Al importarlo: crear la credencial Header Auth (nombre `X-RCC-Clave`, valor = la clave), elegir la credencial de Microsoft y el libro/hoja.
+- Libro de entrada vacío con las columnas: `n8n/RCC_Entrada_prueba.xlsx` (subirlo a SharePoint, por ejemplo en RCC/DataLake/Entrada). No escribe en el Master.
