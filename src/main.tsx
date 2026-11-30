@@ -2,6 +2,9 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { registerSW } from "virtual:pwa-register";
 import App from "./App";
+import { tomarWebhookDeLaDireccion } from "./sync";
+
+tomarWebhookDeLaDireccion();
 import "./styles.css";
 
 try { registerSW({ immediate: true }); } catch { /* sin service worker (vista previa) */ }

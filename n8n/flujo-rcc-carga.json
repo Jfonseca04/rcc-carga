@@ -1,0 +1,105 @@
+{
+  "name": "RCC Carga → Excel de entrada",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "rcc-carga",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": { "allowedOrigins": "*" }
+      },
+      "id": "a1f0c6c2-0001-4c1e-9d10-000000000001",
+      "name": "Webhook RCC Carga",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 300],
+      "webhookId": "rcc-carga"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose" },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.body.prueba === true }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a1f0c6c2-0002-4c1e-9d10-000000000002",
+      "name": "¿Es una prueba?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": true, \"mensaje\": \"Conexión OK con n8n\" }",
+        "options": {}
+      },
+      "id": "a1f0c6c2-0003-4c1e-9d10-000000000003",
+      "name": "Responder prueba",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [460, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Un ítem por registro. Solo pasan los que tienen id_registro y una etapa válida.\nconst etapas = ['Preparto', 'Destete', '35 días post servicio'];\nconst regs = Array.isArray($json.body?.registros) ? $json.body.registros : [];\nreturn regs\n  .filter(r => r && r.id_registro && etapas.includes(r.Etapa))\n  .map(r => ({ json: {\n    id_registro: r.id_registro,\n    Cliente: r.Cliente,\n    Fecha: r.Fecha,\n    Semana: r.Semana,\n    Etapa: r.Etapa,\n    Caravana: r.Caravana,\n    Paridad: r.Paridad,\n    Medicion: r.Medicion,\n    CargadoEn: r.CargadoEn,\n    EditadoEn: r.EditadoEn || '',\n    Operario: r.Operario,\n    Origen: r.Origen,\n    Estado: r.Estado,\n    RecibidoEn: new Date().toISOString()\n  } }));"
+      },
+      "id": "a1f0c6c2-0004-4c1e-9d10-000000000004",
+      "name": "Separar registros",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 420]
+    },
+    {
+      "parameters": {
+        "resource": "worksheet",
+        "operation": "upsert",
+        "workbook": { "__rl": true, "mode": "list", "value": "" },
+        "worksheet": { "__rl": true, "mode": "list", "value": "" },
+        "columnToMatchOn": "id_registro",
+        "dataMode": "autoMap",
+        "options": {}
+      },
+      "id": "a1f0c6c2-0005-4c1e-9d10-000000000005",
+      "name": "Guardar en Excel de entrada",
+      "type": "n8n-nodes-base.microsoftExcel",
+      "typeVersion": 2.1,
+      "position": [700, 420]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": true, \"recibidos\": {{ $input.all().length }} }",
+        "options": {}
+      },
+      "id": "a1f0c6c2-0006-4c1e-9d10-000000000006",
+      "name": "Responder OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [940, 420]
+    }
+  ],
+  "connections": {
+    "Webhook RCC Carga": { "main": [[{ "node": "¿Es una prueba?", "type": "main", "index": 0 }]] },
+    "¿Es una prueba?": {
+      "main": [
+        [{ "node": "Responder prueba", "type": "main", "index": 0 }],
+        [{ "node": "Separar registros", "type": "main", "index": 0 }]
+      ]
+    },
+    "Separar registros": { "main": [[{ "node": "Guardar en Excel de entrada", "type": "main", "index": 0 }]] },
+    "Guardar en Excel de entrada": { "main": [[{ "node": "Responder OK", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}
